@@ -122,7 +122,7 @@ dl.kv dt{color:var(--stone)} dl.kv dd{margin:0}
 // this page: after the access code is checked, the script hands out the dictionaries that code opens
 // and their word lists (made by make_recorder_list.py, kept in the team's Drive). The phone keeps a
 // copy of the list for use without a connection.
-const VERSION = '2026-11-13.4';
+const VERSION = '2026-12-03.1';
 const $ = s => document.querySelector(s);
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fold = s => (s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/['’ꞌʔ]/g,'').replace(/\s+/g,' ').trim();
@@ -221,7 +221,12 @@ function wordBar(){ const n = unsent().length;
 // Each recording is a video, or sound only when the speaker chooses «Solo audio» (kept in the
 // settings, S.media; changed at any time on the recording screen). The choice is saved with each
 // recording (take.media) and in the word's record.
-const MEDIA = () => (S && S.media) || 'video';
+// A list whose dictionary block says "media": "video" is AUDIO-VIDEO ONLY (version 2026-12-03.1; ruling of
+// Heriberto Avelino, 3 Dec 2026, for the Central Pame verbs: "this is a video project", "by video I mean
+// audio-video"): every take is picture and sound in one file, «Solo audio» is not offered, and a take
+// without picture or without sound cannot be kept. Other lists keep the free choice.
+const VIDEO_ONLY = () => !!(LIST && LIST.dictionary.media === 'video');
+const MEDIA = () => VIDEO_ONLY() ? 'video' : ((S && S.media) || 'video');
 let STREAM_KIND = null;
 let STREAM = null, REC = null, CHUNKS = [], T0 = 0, TIMER = null, PENDING = null, TRIES = {};
 let AUDIOCTX = null, METER = null;
@@ -318,9 +323,9 @@ async function renderWord(id, at){
   bar('');
   $('#main').innerHTML = `
     <a class="chip" href="#" style="text-decoration:none;display:inline-block">‹ Palabras</a>
-    <div class="media" role="group" aria-label="Grabar">
+    ${VIDEO_ONLY() ? '' : `<div class="media" role="group" aria-label="Grabar">
       <button type="button" data-m="video" aria-pressed="${MEDIA()==='video'}">Video</button>
-      <button type="button" data-m="audio" aria-pressed="${MEDIA()==='audio'}">Solo audio</button></div>
+      <button type="button" data-m="audio" aria-pressed="${MEDIA()==='audio'}">Solo audio</button></div>`}
     <div class="stage${MEDIA()==='audio'?' audio':''}" id="stage"><video id="vid" playsinline muted class="mirror"></video>
       <div class="mic" aria-hidden="true">${ICON_MIC}</div><span class="live" id="live">● 0:00</span></div>
     <div class="meter"><i></i></div>
@@ -377,6 +382,11 @@ async function showLive(w, slots, i){
   $('#recB').onclick = () => startRec(w, slots, i);
 }
 function startRec(w, slots, i){
+  // a video take needs a working camera: if the picture track is missing or has stopped, nothing is recorded
+  if (MEDIA() === 'video' && !(STREAM && STREAM.getVideoTracks().some(t => t.readyState === 'live'))){
+    $('#out').innerHTML = '<div class="msg err">La cámara no está funcionando, así que no se puede grabar el video. Permita el acceso a la cámara para esta página y vuelva a intentarlo.</div>';
+    stopCamera(); showLive(w, slots, i); return;
+  }
   const s = slots[i]; const key = `${w.id}|${s.role}`; TRIES[key] = (TRIES[key] || 0) + 1;
   CHUNKS = []; PEAK = 0; lockMedia(true); bar('');
   const media = MEDIA();
@@ -388,7 +398,9 @@ function startRec(w, slots, i){
     const dur = (performance.now() - T0) / 1000;
     const type = (REC.mimeType || (media === 'audio' ? MIME_AUDIO || 'audio/webm' : MIME || 'video/webm')).split(';')[0];
     PENDING = {blob: new Blob(CHUNKS, {type}), media, duration_s: Math.round(dur * 10) / 10, peak: PEAK};
-    review(w, slots, i); };
+    // a video take is opened once to see whether it holds a picture (its width and height)
+    (media === 'video' ? hasPicture(PENDING.blob) : Promise.resolve(null))
+      .then(pic => { if (PENDING){ PENDING.picture = pic; review(w, slots, i); } }); };
   REC.start(250); T0 = performance.now();
   $('#stage').classList.add('on');
   TIMER = setInterval(() => { const t = (performance.now() - T0) / 1000; $('#live').textContent = `● ${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;
@@ -397,6 +409,18 @@ function startRec(w, slots, i){
   $('#stopB').onclick = stopRec;
 }
 function stopRec(){ if (REC && REC.state === 'recording') REC.stop(); }
+// true when the file has a picture, false when it has none, null when this could not be told within 6 s
+function hasPicture(blob){
+  return new Promise(ok => {
+    const v = document.createElement('video'), url = URL.createObjectURL(blob);
+    const done = r => { clearTimeout(t); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); ok(r); };
+    const t = setTimeout(() => done(null), 6000);
+    v.muted = true; v.preload = 'metadata';
+    v.onloadedmetadata = () => done(v.videoWidth > 0 && v.videoHeight > 0);
+    v.onerror = () => done(false);
+    v.src = url;
+  });
+}
 function playBlob(blob){
   const v = $('#vid'); v.srcObject = null; v.classList.remove('mirror'); v.muted = false;
   if (v.dataset.url) URL.revokeObjectURL(v.dataset.url);
@@ -407,14 +431,18 @@ function review(w, slots, i){
   // no signal at all (peak under 0.003): the microphone is off or muted. Such a take cannot be kept: there
   // is nothing in it. (13 Nov 2026: a test take with the laptop's microphone off was kept and sent, peak 0.)
   const silent = p.peak < .003;
+  // audio-video only: a take whose picture is missing cannot be kept either
+  const noPicture = VIDEO_ONLY() && p.picture === false;
+  const blocked = silent || noPicture;
   const warn = silent ? 'No se oyó nada: el micrófono está apagado o silenciado. Esta grabación no tiene sonido y no se puede guardar. Encienda el micrófono y grabe otra vez.'
+    : noPicture ? 'No se grabó la imagen: la cámara no funcionó. Esta grabación no tiene video y no se puede guardar. Revise que la cámara esté permitida para esta página y grabe otra vez.'
     : p.duration_s < 0.6 ? 'La grabación es muy corta. ¿Se grabó todo?'
     : p.peak > .97 ? 'La voz llegó demasiado fuerte y puede oírse distorsionada. Aleje un poco el teléfono y grabe otra vez.'
     : p.peak < .05 ? 'La voz se oye muy baja. Acérquese un poco al teléfono y grabe otra vez.' : '';
-  $('#out').innerHTML = warn ? `<div class="msg ${silent ? 'err' : 'warn'}">${warn}</div>` : '';
+  $('#out').innerHTML = warn ? `<div class="msg ${blocked ? 'err' : 'warn'}">${warn}</div>` : '';
   $('#ctl').innerHTML = `<div class="row"><button class="btn ghost" type="button" id="pl">▶ Escuchar</button>
     <button class="btn ghost" type="button" id="again">↺ Otra vez</button></div>
-    ${silent ? '' : '<button class="btn okb wide" type="button" id="keep" style="margin-top:10px">✓ Me quedo con esta</button>'}`;
+    ${blocked ? '' : '<button class="btn okb wide" type="button" id="keep" style="margin-top:10px">✓ Me quedo con esta</button>'}`;
   playBlob(p.blob);
   $('#pl').onclick = () => playBlob(p.blob);
   stageAs(p.media);
