@@ -134,7 +134,7 @@ dl.kv dt{color:var(--stone)} dl.kv dd{margin:0}
 // this page: after the access code is checked, the script hands out the dictionaries that code opens
 // and their word lists (made by make_recorder_list.py, kept in the team's Drive). The phone keeps a
 // copy of the list for use without a connection.
-const VERSION = '2026-12-03.3';
+const VERSION = '2026-12-21.1';
 const $ = s => document.querySelector(s);
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fold = s => (s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/['’ꞌʔ]/g,'').replace(/\s+/g,' ').trim();
@@ -195,6 +195,17 @@ function wordOf(id){
 // Version 2026-12-03.2: the link reads «Escribir o corregir la forma» (ruling of H. Avelino, 3 Dec 2026: "there
 // should be an option to write/correct the given forms"), so that it also covers a spelling correction, not
 // only another pronunciation. What it does is unchanged; writing stays optional.
+// Version 2026-12-21.1: «Lo digo de otra manera», for every dictionary and every part of a list entry
+// (word, translation, example, translation of an example). Ruling of H. Avelino, 21 Dec 2026, on a Maya
+// example the speaker would not say as printed («kin áantikech»; Angel Ucan: «kin wáantikech»): "leaving the
+// original as it is, and give the opportunity of 'alternative' (either entry, example, etc)". The link opens
+// the same box as in the paradigm lists; the speaker writes the text as they say it and records THAT. The
+// list's text is never changed: the alternative is kept in the word's record as `typed_forms` (by role), and
+// every recording also carries `text_said`, the alternative that was written when the take was kept (empty
+// when the speaker read the text as shown). The box opens with the printed text in it, so that the speaker
+// changes a word and does not retype a sentence; a text left equal to the printed one is no alternative and
+// is not kept. Not offered for words and examples the speaker added themselves:
+// those are theirs to correct with «Corregir el texto».
 const PAR = () => !!(LIST && LIST.dictionary.mode === 'paradigms');
 function allWords(){
   const added = [...LOCAL.values()].filter(v => v.is_new).sort((a,b) => (b.created||'').localeCompare(a.created||''));
@@ -335,6 +346,9 @@ async function renderWord(id, at){
   let i = at != null ? at : slots.findIndex(s => !takeOf(id, s.role)); if (i < 0) i = 0;
   CUR = {id, i}; PENDING = null;
   const s = slots[i], t = takeOf(id, s.role);
+  // «Lo digo de otra manera»: for the parts that come from the list, not for what the speaker added
+  const nAdded = (w.added || []).length, nEx = +(s.role.split('_')[1] || 0);
+  const canAlt = PAR() || (!w.is_new && !(nEx && nEx > w.examples.length - nAdded));
   bar('');
   $('#main').innerHTML = `
     <a class="chip" href="#" style="text-decoration:none;display:inline-block">‹ Palabras</a>
@@ -349,9 +363,10 @@ async function renderWord(id, at){
       ${s.ask ? `<div class="text long ask">Diga cómo se dice en ${esc(LIST.dictionary.language_name || 'su lengua')}</div>
         <input class="f" id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Si puede, escríbala aquí" value="${esc((w.typed || {})[s.role] || '')}">`
         : `<div class="text${s.text.length > 28 ? ' long' : ''}">${esc(s.text)}</div>
-          ${PAR() ? `<button type="button" class="lnk" id="diff"${(w.typed || {})[s.role] ? ' hidden' : ''}>Escribir o corregir la forma</button>
-          <div id="diffBox"${(w.typed || {})[s.role] ? '' : ' hidden'}><input class="f" id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Escriba la forma como usted la dice" value="${esc((w.typed || {})[s.role] || '')}">
-            <p class="note" style="margin:6px 0 0">Grabe la forma como usted la dice. Si se equivocó, borre lo que escribió.</p></div>` : ''}`}</div>
+          ${canAlt ? `<button type="button" class="lnk" id="diff"${(w.typed || {})[s.role] ? ' hidden' : ''}>${PAR() ? 'Escribir o corregir la forma' : 'Lo digo de otra manera'}</button>
+          <div id="diffBox"${(w.typed || {})[s.role] ? '' : ' hidden'}>${PAR() ? `<input class="f" id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Escriba la forma como usted la dice" value="${esc((w.typed || {})[s.role] || '')}">`
+            : `<textarea class="f" id="typed" rows="${s.text.length > 40 ? 3 : 1}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Escriba el texto como usted lo dice">${esc((w.typed || {})[s.role] || '')}</textarea>`}
+            <p class="note" style="margin:6px 0 0">${PAR() ? 'Grabe la forma como usted la dice. Si se equivocó, borre lo que escribió.' : 'Cambie aquí lo que usted dice de otra manera y grabe lo que escribió. El texto de arriba no cambia. Si se equivocó, borre lo que escribió.'}</p></div>` : ''}`}</div>
     <div class="controls" id="ctl"></div>
     <div id="out"></div></div></div>
     ${PAR() ? `<h3 class="lsth">Las ${slots.length} formas de este verbo</h3>
@@ -372,12 +387,12 @@ async function renderWord(id, at){
   });
   $('#addEx').onclick = () => go(`#ejemplo/${encodeURIComponent(id)}`);
   if ($('#typed')) $('#typed').oninput = async () => { const key = `${DICT()}|${id}`, loc = LOCAL.get(key) || {};
-    const v = $('#typed').value.replace(/\s+/g, ' ').trim(); loc.typed = {...(loc.typed || {})}; if (v) loc.typed[s.role] = v; else delete loc.typed[s.role];
+    const v = $('#typed').value.replace(/\s+/g, ' ').trim(); loc.typed = {...(loc.typed || {})}; if (v && (PAR() || v !== s.text.replace(/\s+/g, ' ').trim())) loc.typed[s.role] = v; else delete loc.typed[s.role];
     await db.put('local', key, loc); LOCAL.set(key, loc); markRecordDirty(id);
     const li = $('#main').querySelector(`.slots li[data-k="${i}"] .x`);
     if (li && s.ask) li.textContent = v || 'falta: no está escrita';
-    else if (li){ let sp = li.querySelector('.said'); if (!sp){ sp = document.createElement('span'); sp.className = 'said'; li.appendChild(sp); } sp.textContent = v ? ` · usted dice: ${v}` : ''; } };
-  if ($('#diff')) $('#diff').onclick = () => { $('#diff').hidden = true; $('#diffBox').hidden = false; $('#typed').focus(); };
+    else if (li){ let sp = li.querySelector('.said'); if (!sp){ sp = document.createElement('span'); sp.className = 'said'; li.appendChild(sp); } sp.textContent = (loc.typed[s.role] || '') ? ` · usted dice: ${v}` : ''; } };
+  if ($('#diff')) $('#diff').onclick = () => { $('#diff').hidden = true; $('#diffBox').hidden = false; if (!PAR() && !$('#typed').value) $('#typed').value = s.text; $('#typed').focus(); };
   if ($('#editTx')) $('#editTx').onclick = () => go(`#texto/${encodeURIComponent(id)}`);
   if (t) showSaved(w, slots, i, t); else await showLive(w, slots, i);
 }
@@ -467,7 +482,7 @@ function review(w, slots, i){
     $('#keep').disabled = true;
     const s = slots[i], key = `${DICT()}|${w.id}|${s.role}`;
     const take = {dict: DICT(), entry: w.id, role: s.role, text: s.text, blob: p.blob, media: p.media, mime: p.blob.type, ext: extOf(p.blob.type),
-      duration_s: p.duration_s, peak: Math.round(p.peak * 1000) / 1000, recorded_at: new Date().toISOString(), stamp: stamp(),
+      duration_s: p.duration_s, peak: Math.round(p.peak * 1000) / 1000, recorded_at: new Date().toISOString(), stamp: stamp(), said: (wordOf(w.id).typed || {})[s.role] || '',
       tries: TRIES[`${w.id}|${s.role}`] || 1, sent: false};
     try { await db.put('takes', key, take); TAKES.set(key, take); }
     catch(e){ $('#out').innerHTML = '<div class="msg err">No se pudo guardar en el teléfono. ¿Tiene espacio libre?</div>'; $('#keep').disabled = false; return; }
@@ -617,10 +632,10 @@ function recordOf(id){
   const w = wordOf(id);
   return {dictionary: DICT(), list_built: LIST.dictionary.built, entry: id, is_new: !!w.is_new, speaker: S.name,
     texts: {headword: w.headword, gloss_es: w.gloss_es, examples: w.examples.map(x => PAR() ? {cell: x.cell, label: x.label, text: x.text} : {text: x.text, translation_es: x.translation_es})},
-    ...(PAR() ? {typed_forms: w.typed || {}} : {}),
+    ...(w.is_new ? {} : {typed_forms: w.typed || {}}),
     added_examples: w.is_new ? [] : (w.added || []).map(x => ({text: x.text, translation_es: x.translation_es})),
     recordings: Object.fromEntries(slotsOf(w).map(s => [s.role, takeOf(id, s.role)]).filter(([, t]) => t)
-      .map(([r, t]) => [r, {file: fileName(t), media: t.media || 'video', text_shown: t.text, recorded_at: t.recorded_at, duration_s: t.duration_s, peak: t.peak, tries: t.tries, mime: t.mime}])),
+      .map(([r, t]) => [r, {file: fileName(t), media: t.media || 'video', text_shown: t.text, text_said: t.said || '', recorded_at: t.recorded_at, duration_s: t.duration_s, peak: t.peak, tries: t.tries, mime: t.mime}])),
     work: WORK_OF.get(id) || null,
     access: S.new_only ? 'new words only' : 'word list and new words',
     device: navigator.userAgent, app_version: VERSION, written_at: new Date().toISOString()};
