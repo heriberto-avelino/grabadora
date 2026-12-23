@@ -134,7 +134,7 @@ dl.kv dt{color:var(--stone)} dl.kv dd{margin:0}
 // this page: after the access code is checked, the script hands out the dictionaries that code opens
 // and their word lists (made by make_recorder_list.py, kept in the team's Drive). The phone keeps a
 // copy of the list for use without a connection.
-const VERSION = '2026-12-21.1';
+const VERSION = '2026-12-23.1';
 const $ = s => document.querySelector(s);
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fold = s => (s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/['’ꞌʔ]/g,'').replace(/\s+/g,' ').trim();
@@ -156,6 +156,7 @@ const db = (() => { let p; const open = () => p || (p = new Promise((ok, ko) => 
     get: (s, k) => tx(s, 'readonly', o => o.get(k)),
     put: (s, k, v) => tx(s, 'readwrite', o => o.put(v, k)),
     del: (s, k) => tx(s, 'readwrite', o => o.delete(k)),
+    putMany: (s, pairs) => tx(s, 'readwrite', o => { let q; for (const [k, v] of pairs) q = o.put(v, k); return q; }),
     all: s => open().then(d => new Promise((ok, ko) => { const out = []; const t = d.transaction(s, 'readonly');
       t.objectStore(s).openCursor().onsuccess = e => { const c = e.target.result; if (c){ out.push([c.key, c.value]); c.continue(); } };
       t.oncomplete = () => ok(out); t.onerror = () => ko(t.error); })),
@@ -228,6 +229,96 @@ function statusOf(w){
   return n === 0 ? 'none' : n === s.length ? 'done' : 'part';
 }
 const unsent = () => [...TAKES.values()].filter(t => !t.sent);
+
+// ---------- recovering the place from Drive (version 2026-12-23.1) ----------
+// Why: the marks of what a speaker has recorded live only in this browser. On 22 Dec 2026 Angel Ucan cleared
+// his phone's browser data and the recorder showed «Por grabar 6452», though 1,674 of his videos (351 entries)
+// were in the team's Drive. Ruling of H. Avelino, 23 Dec 2026: the recorder recovers the place by itself, and a
+// recovered part looks like any part recorded and sent from this phone ("Same look: simplest for him; the list
+// just looks as it did before the reset").
+// What it does: asks the team's script (action "progress") for the files and the records already in this
+// speaker's folder, and for every part that has a file in Drive and no take on this phone it writes a take
+// marked as sent, without the video (the same state as after «Liberar espacio»: the part counts as recorded,
+// «Grabar de nuevo» works, there is nothing to play). From the word's record it also brings back what the
+// speaker wrote («Lo digo de otra manera», forms written in a paradigm list), the examples and the new words
+// they added, and the working time, so that a record sent again later says what the first one said.
+// It never touches a part that has a take on this phone, and it sends nothing.
+// A file whose word has no record in Drive, or whose record names an older take (22 Dec 2026: the records of
+// 36 of Angel Ucan's entries never arrived), is recovered from the file's name alone: such a take is marked
+// restored "file name". The page does not write a record for a word just because it was opened when all its
+// takes are of that kind; if the speaker records a part of it again, the record that is then sent says, for
+// each such part, `restored`, and gives the list's text as text_shown because that is what the page shows,
+// not because the phone knows what was on screen that day.
+// When: once per phone, dictionary and speaker, by itself (at the start and after «Guardar» in Ajustes), and
+// whenever the speaker presses «Buscar mis grabaciones ya enviadas» in Ajustes. Needs a connection and the
+// script of 23 Dec 2026 or later; with an older script it does nothing and tries again at the next visit.
+let RESTORING = false;
+const RESTORE_KEY = () => `restored|${DICT()}|${S.slug}`;
+const MIME_OF_EXT = {mp4: 'video/mp4', m4a: 'audio/mp4', webm: 'video/webm'};
+async function restoreFromDrive(){
+  if (RESTORING || !S || !LIST || !navigator.onLine) return null;
+  RESTORING = true;
+  try {
+    const files = [], records = []; let token = null;
+    do { const r = await post({...base(), action: 'progress', token}); files.push(...r.files); records.push(...r.records); token = r.token; } while (token);
+    const recs = new Map(records.map(r => [r.entry, r]));
+    const esc_ = S.slug.replace(/-/g, '\\-');
+    const re = new RegExp(`^(.+)_(headword|gloss_es|example_\\d+|translation_\\d+)_${esc_}_(\\d{8}-\\d{6})\\.([a-z0-9]+)$`);
+    const latest = new Map();                       // "entry|role" -> the latest file of that part
+    for (const n of files){ const m = re.exec(n); if (!m) continue;
+      const k = `${m[1]}|${m[2]}`, o = latest.get(k); if (!o || o.stamp < m[3]) latest.set(k, {entry: m[1], role: m[2], stamp: m[3], ext: m[4], name: n}); }
+    const inList = new Set(LIST.entries.map(e => e.id));
+    const locPairs = [], takePairs = [], timePairs = [];
+    // what the speaker wrote and added, from the records, where this phone has nothing of its own
+    for (const r of records){
+      const key = `${DICT()}|${r.entry}`, loc = LOCAL.get(key);
+      if (!inList.has(r.entry)){
+        if (r.is_new && r.texts && !loc && [...latest.values()].some(f => f.entry === r.entry)){
+          const v = {id: r.entry, is_new: true, headword: r.texts.headword || '', gloss_es: r.texts.gloss_es || '',
+            examples: (r.texts.examples || []).map(x => ({text: x.text || '', translation_es: x.translation_es || ''})), created: r.written_at || '', speaker: S.name};
+          LOCAL.set(key, v); locPairs.push([key, v]); }
+        continue; }
+      const typed = r.typed_forms && Object.keys(r.typed_forms).length ? r.typed_forms : null;
+      const added = r.added_examples && r.added_examples.length ? r.added_examples : null;
+      if ((typed || added) && !(loc && (loc.typed || loc.added_examples))){
+        const v = {...(loc || {}), ...(typed ? {typed} : {}), ...(added ? {added_examples: added.map(x => ({text: x.text, translation_es: x.translation_es}))} : {})};
+        LOCAL.set(key, v); locPairs.push([key, v]); }
+    }
+    if (locPairs.length) await db.putMany('local', locPairs);
+    const slotCache = new Map();
+    for (const f of latest.values()){
+      const key = `${DICT()}|${f.entry}|${f.role}`; if (TAKES.has(key)) continue;
+      if (!slotCache.has(f.entry)){ const w = wordOf(f.entry); slotCache.set(f.entry, w ? new Map(slotsOf(w).map(x => [x.role, x])) : null); }
+      const slots = slotCache.get(f.entry), slot = slots && slots.get(f.role); if (!slot) continue;
+      const r = recs.get(f.entry), rr = r && r.recordings && r.recordings[f.role], known = !!(rr && rr.file === f.name);
+      const t = {dict: DICT(), entry: f.entry, role: f.role, text: known && rr.text_shown != null ? rr.text_shown : slot.text, blob: null,
+        media: known ? (rr.media || 'video') : (f.ext === 'm4a' ? 'audio' : 'video'), mime: known && rr.mime ? rr.mime : (MIME_OF_EXT[f.ext] || ''), ext: f.ext,
+        duration_s: known ? rr.duration_s : null, peak: known ? rr.peak : null, recorded_at: known ? rr.recorded_at : null, stamp: f.stamp,
+        said: known ? (rr.text_said || '') : '', tries: known ? (rr.tries || 1) : 1, sent: true, sent_at: null, restored: known ? 'record' : 'file name'};
+      TAKES.set(key, t); takePairs.push([key, t]);
+    }
+    for (let i = 0; i < takePairs.length; i += 400) await db.putMany('takes', takePairs.slice(i, i + 400));
+    for (const r of records){ const k = `time|${DICT()}|${r.entry}`, w = r.work;
+      if (w && typeof w.active_s === 'number' && !(await db.get('kv', k)))
+        timePairs.push([k, {first_opened_at: w.first_opened_at || null, screen_s: w.recording_screen_s != null ? w.recording_screen_s : w.active_s, forms_s: w.forms_s || 0, last_active_at: w.last_active_at || null}]); }
+    if (timePairs.length) await db.putMany('kv', timePairs);
+    const res = {at: new Date().toISOString(), files: files.length, parts: takePairs.length, words: new Set(takePairs.map(([, t]) => t.entry)).size};
+    await db.put('kv', RESTORE_KEY(), res);
+    return res;
+  } catch(e){ return null; }
+  finally { RESTORING = false; }
+}
+// once per phone, dictionary and speaker; in the background, and the list is drawn again when it ends
+async function restoreOnce(){
+  if (!S || !LIST || S.new_only || (await db.get('kv', RESTORE_KEY()))) return;
+  const pr = restoreFromDrive();
+  if (!location.hash) renderList();
+  const res = await pr;
+  if (!location.hash) renderList();
+  return res;
+}
+// a word all of whose takes on this phone were recovered from file names: the phone has no record of it
+const namesOnly = w => { const ts = slotsOf(w).map(x => takeOf(w.id, x.role)).filter(Boolean); return ts.length > 0 && ts.every(t => t.restored === 'file name'); };
 
 // ---------- header and bottom bar ----------
 function chrome(){
@@ -322,6 +413,7 @@ function renderList(){
         : '<p class="note">Todavía no ha agregado palabras.</p>'}`;
   } else {
   main.innerHTML = `
+    ${RESTORING ? '<div class="msg ok" id="rst">Buscando sus grabaciones ya enviadas… Puede seguir trabajando.</div>' : ''}
     <input class="search" id="q" type="search" placeholder="Buscar en ${esc(LIST.dictionary.language_name)} o español" value="${esc(($('#q')||{}).value||'')}" autocomplete="off">
     <div class="tabs" role="group" aria-label="Mostrar">
       ${[['todas',`Todas ${words.length}`],['por',`Por grabar ${count('none')}`],['inc',`Incompletas ${count('part')}`],['com',`Completas ${count('done')}`],...(PAR() ? [] : [['nuevas',`Nuevas ${words.filter(w=>w.is_new).length}`]])]
@@ -598,7 +690,7 @@ async function workFlush(){
     t.screen_s += b.screen; t.forms_s += b.forms; t.last_active_at = now;
     await db.put('kv', k, t);
     const w = id !== '(nueva)' && LIST && wordOf(id);
-    if (w && (w.is_new || statusOf(w) !== 'none')) await markRecordDirty(id);
+    if (w && (w.is_new || statusOf(w) !== 'none') && !namesOnly(w)) await markRecordDirty(id);
   }
 }
 async function workMove(from, to){
@@ -635,7 +727,8 @@ function recordOf(id){
     ...(w.is_new ? {} : {typed_forms: w.typed || {}}),
     added_examples: w.is_new ? [] : (w.added || []).map(x => ({text: x.text, translation_es: x.translation_es})),
     recordings: Object.fromEntries(slotsOf(w).map(s => [s.role, takeOf(id, s.role)]).filter(([, t]) => t)
-      .map(([r, t]) => [r, {file: fileName(t), media: t.media || 'video', text_shown: t.text, text_said: t.said || '', recorded_at: t.recorded_at, duration_s: t.duration_s, peak: t.peak, tries: t.tries, mime: t.mime}])),
+      .map(([r, t]) => [r, {file: fileName(t), media: t.media || 'video', text_shown: t.text, text_said: t.said || '', recorded_at: t.recorded_at, duration_s: t.duration_s, peak: t.peak, tries: t.tries, mime: t.mime,
+        ...(t.restored === 'file name' ? {restored: 'from the file name in Drive; the phone had no record of this take, and text_shown is the text of the list'} : {})}])),
     work: WORK_OF.get(id) || null,
     access: S.new_only ? 'new words only' : 'word list and new words',
     device: navigator.userAgent, app_version: VERSION, written_at: new Date().toISOString()};
@@ -720,6 +813,8 @@ async function renderSetup(){
     </form>
     ${first ? '' : `<h3>En este teléfono</h3>
       <dl class="kv"><dt>Grabaciones</dt><dd>${TAKES.size} (${unsent().length} por enviar)</dd>${used ? `<dt>Espacio usado</dt><dd>${used}</dd>` : ''}<dt>Versión</dt><dd>${VERSION}</dd></dl>
+      ${S.new_only ? '' : `<button class="btn ghost wide" type="button" id="rstB">Buscar mis grabaciones ya enviadas</button>
+        <p class="note">Si este teléfono no muestra lo que usted ya grabó y envió (teléfono nuevo, o se borraron los datos del navegador), aquí se recupera su avance. Necesita conexión.</p><div id="rstRes"></div>`}
       ${sentWithBlob.length ? `<button class="btn ghost wide" type="button" id="free">Liberar espacio: borrar del teléfono las ${sentWithBlob.length} grabaciones ya enviadas</button>
         <p class="note">Las grabaciones enviadas ya están guardadas en el diccionario; aquí solo se borra la copia del teléfono.</p>` : ''}`}`;
   $('#fm').onsubmit = async ev => {
@@ -749,6 +844,16 @@ async function renderSetup(){
     S = {name: who, slug, person, code, dict, dicts, new_only, media: (S && S.media) || 'video'}; await db.put('kv', 'settings', S);
     try { await openDict(); } catch(e){ $('#res').innerHTML = '<div class="msg err">No se pudo traer la lista de palabras. Revise la conexión y vuelva a intentarlo.</div>'; return; }
     go('', true);
+    restoreOnce().catch(() => {});
+  };
+  if ($('#rstB')) $('#rstB').onclick = async () => {
+    const b = $('#rstB'); b.disabled = true; b.textContent = 'Buscando…';
+    const r = await restoreFromDrive();
+    if (!$('#rstRes')) return;
+    b.disabled = false; b.textContent = 'Buscar mis grabaciones ya enviadas';
+    $('#rstRes').innerHTML = !r ? '<div class="msg err">No se pudo buscar. Revise la conexión y vuelva a intentarlo.</div>'
+      : r.parts ? `<div class="msg ok">Se recuperaron ${r.parts} grabaciones de ${r.words} palabras.</div>`
+      : '<div class="msg ok">Este teléfono ya tiene todo lo que usted ha enviado.</div>';
   };
   if ($('#free')) $('#free').onclick = async () => {
     for (const t of sentWithBlob){ const k = `${t.dict}|${t.entry}|${t.role}`; const c = {...t, blob: null}; await db.put('takes', k, c); TAKES.set(k, c); }
@@ -789,6 +894,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && !(R
     S = (await db.get('kv', 'settings')) || null;
     if (S) try { await openDict(); } catch(_){ S = null; }   // no list on the phone yet: set up again
     chrome(); route();
+    restoreOnce().catch(() => {});
   } catch(e){
     $('#main').innerHTML = '<div class="msg err">No se pudo abrir la grabadora. Revise la conexión y vuelva a cargar la página.</div>';
   }
